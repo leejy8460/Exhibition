@@ -33,6 +33,7 @@
   let currentColumnCount = null;
   let relayoutTimer = null;
   let captionRequestId = 0;
+  let loadToken = 0;
   let currentWorks = [];
   let loading = false;
   let activeBlobUrls = [];
@@ -467,19 +468,36 @@
     return works.slice(0, IMAGE_COUNT);
   }
 
+  function restoreExhibitionControls() {
+    grid.classList.remove("is-renewing");
+    renewBtn.disabled = false;
+    sourceSelect.disabled = false;
+    renewBtn.textContent = "전시 갱신";
+    loading = false;
+    updateFolderButtons();
+  }
+
+  function showGalleryError(message) {
+    disconnectObserver();
+    const paragraph = document.createElement("p");
+    paragraph.className = "gallery__error";
+    paragraph.textContent =
+      message || "전시를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.";
+    grid.replaceChildren(paragraph);
+  }
+
   async function loadExhibition({ forceRefresh = false } = {}) {
-    if (loading) return;
+    const token = ++loadToken;
     loading = true;
+    captionRequestId += 1;
 
     const source = currentSource();
     updateSourceCopy(source);
     applyPhotoSize();
 
     renewBtn.disabled = true;
-    sourceSelect.disabled = true;
-    if (addFolderBtn) addFolderBtn.disabled = true;
-    if (removeFolderBtn) removeFolderBtn.disabled = true;
     renewBtn.textContent = "불러오는 중…";
+    if (addFolderBtn) addFolderBtn.disabled = true;
     grid.classList.add("is-renewing");
 
     if (lightbox.open) lightbox.close();
@@ -490,9 +508,16 @@
 
       if (!works) {
         works = await fetchFreshWorks(source);
+        if (token !== loadToken) return;
         if (!source.isLocal) {
           saveWorksCache(source.id, works);
         }
+      }
+
+      if (token !== loadToken) return;
+
+      if (source.isLocal && (!works || works.length === 0)) {
+        throw new Error(`"${source.label}" 폴더에 표시할 이미지가 없습니다.`);
       }
 
       currentWorks = works;
@@ -503,27 +528,23 @@
         !source.isLocal &&
         currentWorks.some((work) => !work.title);
       await renderWorks(currentWorks, { pendingAi });
+      if (token !== loadToken) return;
       await maybeGenerateAiTitles(source, currentWorks);
+      if (token !== loadToken) return;
       warmImageCache(currentWorks);
     } catch (error) {
+      if (token !== loadToken) return;
       console.error(error);
-      const cached = loadWorksCache(source.id);
+      const cached = source.isLocal ? null : loadWorksCache(source.id);
       if (cached?.length) {
         currentWorks = cached;
         await renderWorks(currentWorks);
       } else {
-        grid.innerHTML = `<p class="gallery__error">${
-          error?.message ||
-          "전시를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요."
-        }</p>`;
+        showGalleryError(error?.message);
       }
     } finally {
-      grid.classList.remove("is-renewing");
-      renewBtn.disabled = false;
-      sourceSelect.disabled = false;
-      renewBtn.textContent = "전시 갱신";
-      loading = false;
-      updateFolderButtons();
+      if (token !== loadToken) return;
+      restoreExhibitionControls();
     }
   }
 
@@ -574,14 +595,17 @@
     );
     if (!confirmed) return;
 
+    loadToken += 1;
     try {
       await LocalFolders.deleteFolder(id);
       clearWorksCache(id);
       revokeBlobUrls();
       await populateSourceSelect(DEFAULT_SOURCE);
       updateSourceCopy(currentSource());
+      loading = false;
       await loadExhibition({ forceRefresh: false });
     } catch (error) {
+      restoreExhibitionControls();
       window.alert(error?.message || "폴더 전시를 삭제하지 못했습니다.");
     }
   }

@@ -69,12 +69,79 @@
     });
   }
 
+  const DIRECTORY_PROBE_MS = 8000;
+
+  function withTimeout(promise, ms, error) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(error), ms);
+      promise.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (reason) => {
+          clearTimeout(timer);
+          reject(reason);
+        }
+      );
+    });
+  }
+
+  function stallError() {
+    const error = new Error("directory-stall");
+    error.name = "TimeoutError";
+    return error;
+  }
+
+  function isMissingFolderError(error) {
+    return (
+      error?.name === "NotFoundError" ||
+      error?.name === "NotReadableError" ||
+      error?.name === "InvalidStateError"
+    );
+  }
+
+  function missingFolderError(folderName) {
+    return new Error(
+      `"${folderName}" 폴더를 찾을 수 없습니다. 이동되었거나 삭제된 폴더일 수 있습니다. 목록에서 이 전시를 삭제해 주세요.`
+    );
+  }
+
+  function emptyFolderError(folderName) {
+    return new Error(`"${folderName}" 폴더에 이미지 파일이 없습니다.`);
+  }
+
   async function ensurePermission(handle) {
-    const options = { mode: "read" };
-    if ((await handle.queryPermission(options)) === "granted") {
-      return true;
+    if (!handle || typeof handle.queryPermission !== "function") {
+      const error = new Error("missing-handle");
+      error.name = "NotFoundError";
+      throw error;
     }
-    return (await handle.requestPermission(options)) === "granted";
+
+    const options = { mode: "read" };
+    const current = await withTimeout(
+      handle.queryPermission(options),
+      DIRECTORY_PROBE_MS,
+      stallError()
+    );
+    if (current === "granted") return true;
+    if (typeof handle.requestPermission !== "function") return false;
+
+    try {
+      const requested = await withTimeout(
+        handle.requestPermission(options),
+        DIRECTORY_PROBE_MS,
+        stallError()
+      );
+      return requested === "granted";
+    } catch (error) {
+      if (error?.name === "TimeoutError") {
+        const denied = new Error("permission-timeout");
+        denied.name = "NotAllowedError";
+        throw denied;
+      }
+      throw error;
+    }
   }
 
   async function pickAndAddFolder() {
@@ -116,22 +183,44 @@
     return name.replace(/\.[^.]+$/, "") || name;
   }
 
+  function directoryIterator(dirHandle) {
+    if (dirHandle && typeof dirHandle.keys === "function") return dirHandle.keys();
+    if (dirHandle && typeof dirHandle.values === "function") return dirHandle.values();
+    const error = new Error("missing-directory");
+    error.name = "NotFoundError";
+    throw error;
+  }
+
+  function rememberImageName(names, entry) {
+    const name = typeof entry === "string" ? entry : entry?.name;
+    const kind = typeof entry === "string" ? null : entry?.kind;
+    if (!name || (kind && kind !== "file") || !IMAGE_EXT.test(name)) return;
+    names.push(name);
+  }
+
+  async function nextDirectoryEntry(iterator) {
+    try {
+      return await withTimeout(iterator.next(), DIRECTORY_PROBE_MS, stallError());
+    } catch (error) {
+      if (error?.name === "TimeoutError" && typeof iterator.return === "function") {
+        iterator.return().catch(() => {});
+      }
+      throw error;
+    }
+  }
+
   async function collectImageNames(dirHandle) {
     const names = [];
+    const iterator = directoryIterator(dirHandle);
 
-    // keys()는 파일 내용이나 핸들을 만들지 않고 이름만 돌린다.
-    if (typeof dirHandle.keys === "function") {
-      for await (const name of dirHandle.keys()) {
-        if (IMAGE_EXT.test(name)) names.push(name);
-      }
-      return names;
+    // 지워진 폴더는 keys()가 끝나지 않을 수 있다. 항목이 안 오면 중단하고,
+    // 이름이 계속 나오면 그 목록만 끝까지 모은다.
+    while (true) {
+      const step = await nextDirectoryEntry(iterator);
+      if (step.done) break;
+      rememberImageName(names, step.value);
     }
 
-    for await (const entry of dirHandle.values()) {
-      if (entry.kind !== "file") continue;
-      if (!IMAGE_EXT.test(entry.name)) continue;
-      names.push(entry.name);
-    }
     return names;
   }
 
@@ -153,20 +242,48 @@
   }
 
   async function fetchWorksFromFolder(record, count) {
-    const granted = await ensurePermission(record.handle);
-    if (!granted) {
-      throw new Error(
-        `"${record.name}" 폴더 권한이 없습니다. 폴더를 다시 추가해 주세요.`
+    const folderName = record.name || "Local folder";
+
+    try {
+      const granted = await ensurePermission(record.handle);
+      if (!granted) {
+        throw new Error(
+          `"${folderName}" 폴더 권한이 없습니다. 폴더를 다시 추가해 주세요.`
+        );
+      }
+
+      const names = await collectImageNames(record.handle);
+      if (names.length === 0) {
+        throw emptyFolderError(folderName);
+      }
+
+      const picked = shuffle(names).slice(0, count);
+      const reads = await Promise.all(
+        picked.map(async (name) => {
+          try {
+            return await readPickedFile(record, name);
+          } catch (error) {
+            if (isMissingFolderError(error)) return null;
+            throw error;
+          }
+        })
       );
+      const works = reads.filter(Boolean);
+      if (works.length === 0) {
+        throw emptyFolderError(folderName);
+      }
+      return works;
+    } catch (error) {
+      if (error?.name === "NotAllowedError" || error?.name === "SecurityError") {
+        throw new Error(
+          `"${folderName}" 폴더 권한이 없습니다. 폴더를 다시 추가해 주세요.`
+        );
+      }
+      if (isMissingFolderError(error) || error?.name === "TimeoutError") {
+        throw missingFolderError(folderName);
+      }
+      throw error;
     }
-
-    const names = await collectImageNames(record.handle);
-    if (names.length === 0) {
-      throw new Error(`"${record.name}" 폴더에 이미지 파일이 없습니다.`);
-    }
-
-    const picked = shuffle(names).slice(0, count);
-    return Promise.all(picked.map((name) => readPickedFile(record, name)));
   }
 
   function createLocalSource(record) {
