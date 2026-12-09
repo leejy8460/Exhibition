@@ -116,14 +116,40 @@
     return name.replace(/\.[^.]+$/, "") || name;
   }
 
-  async function collectImageFiles(dirHandle) {
-    const files = [];
+  async function collectImageNames(dirHandle) {
+    const names = [];
+
+    // keys()는 파일 내용이나 핸들을 만들지 않고 이름만 돌린다.
+    if (typeof dirHandle.keys === "function") {
+      for await (const name of dirHandle.keys()) {
+        if (IMAGE_EXT.test(name)) names.push(name);
+      }
+      return names;
+    }
+
     for await (const entry of dirHandle.values()) {
       if (entry.kind !== "file") continue;
       if (!IMAGE_EXT.test(entry.name)) continue;
-      files.push(entry);
+      names.push(entry.name);
     }
-    return files;
+    return names;
+  }
+
+  async function readPickedFile(record, name) {
+    const fileHandle = await record.handle.getFileHandle(name);
+    const file = await fileHandle.getFile();
+    const objectUrl = URL.createObjectURL(file);
+    return {
+      id: `${record.id}-${file.name}-${file.lastModified}`,
+      imageUrl: objectUrl,
+      thumbUrl: objectUrl,
+      largeUrl: objectUrl,
+      title: titleFromFileName(file.name),
+      artist: record.name,
+      width: 480,
+      height: 640,
+      isLocalBlob: true,
+    };
   }
 
   async function fetchWorksFromFolder(record, count) {
@@ -134,31 +160,13 @@
       );
     }
 
-    const fileHandles = await collectImageFiles(record.handle);
-    if (fileHandles.length === 0) {
+    const names = await collectImageNames(record.handle);
+    if (names.length === 0) {
       throw new Error(`"${record.name}" 폴더에 이미지 파일이 없습니다.`);
     }
 
-    const picked = shuffle(fileHandles).slice(0, count);
-    const works = [];
-
-    for (const fileHandle of picked) {
-      const file = await fileHandle.getFile();
-      const objectUrl = URL.createObjectURL(file);
-      works.push({
-        id: `${record.id}-${file.name}-${file.lastModified}`,
-        imageUrl: objectUrl,
-        thumbUrl: objectUrl,
-        largeUrl: objectUrl,
-        title: titleFromFileName(file.name),
-        artist: record.name,
-        width: 480,
-        height: 640,
-        isLocalBlob: true,
-      });
-    }
-
-    return works;
+    const picked = shuffle(names).slice(0, count);
+    return Promise.all(picked.map((name) => readPickedFile(record, name)));
   }
 
   function createLocalSource(record) {
